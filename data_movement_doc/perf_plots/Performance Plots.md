@@ -545,28 +545,33 @@ For more information on this primitive, refer to [README](https://github.com/ten
 ### Quasar IDMA Performance
 
 > Results collected on the `emu-quasar-1x3` emulator (aether `release_Quasar_A0_1.0.0_v2026.W39.0`),
-> test ids 913-917 and 919-921, one Tensix, slow dispatch. Every point copies tiles L1 -> L1 from
-> the DM cores of one kernel, through either the IDMA engine or the NOC (a `noc_async_write`
+> test ids 913-917 and 919-922, one Tensix, slow dispatch. Every point copies tiles L1 -> L1 from
+> the DM cores of one kernel, through either the IDMA engine or the NOC (a non-posted write
 > loopback to the core's own L1). The copy is timed with `rdcycle` on the DM core, not the
 > profiler, so **cycles are DM (overlay) clock cycles**: nominally 2 GHz, against 1.35 GHz for
 > the NOC. Every point verifies `dst == src`. The emulator runs the reset-default L1 hash, not the
 > performant hash silicon uses. IDMA results were within a few percent with the performant hash
 > in an earlier run, but NOC bulk bandwidth was much higher (serialized 64 KB: 162 vs
-> 54 B/cycle), so treat the NOC lines as a lower bound.
+> 56 B/cycle), so treat the NOC lines as a lower bound.
 
-How the IDMA is driven in these tests: one IDMA transaction per tile, addresses from the hardware
-address generator. The request VC auto-increments over the 8 IDMA VCs, so consecutive transactions
+How the copies are issued: both the IDMA and the NOC use the same path, so they pay the same RISC-V
+cost. The hardware address generator produces src and dst, and each tile is one address-generator
+push plus one command-buffer issue. The issue loop is the same five instructions in both modes.
+IDMA: one IDMA transaction per tile. The request VC auto-increments over the 8 IDMA VCs, so consecutive transactions
 land on different IDMA engines (8 engines x 16 B/cycle = 128 B/cycle per Tensix). Optionally,
 `MAX_BYTES_IN_PACKET` splits each tile into packets, and the VC then advances per packet. Up to
-6 DM cores (DM2..DM7) issue concurrently; DM0/DM1 run the runtime.
+6 DM cores (DM2..DM7) issue concurrently; DM0/DM1 run the runtime. NOC: one non-posted write per
+tile on the NOC write VC, waited for on the command buffer's write-ack counter, with
+`MAX_BYTES_IN_PACKET` at the 8 KB that `noc_async_write` uses. Issuing this way costs about 9 DM
+cycles per write, against about 22 for `noc_async_write`.
 
 #### Quasar IDMA vs NOC Bandwidth
 
 Pipelined copy: every tile is issued, then one wait for completion.
 
-- **The IDMA reaches 110-119 B/cycle** (86-93 % of the 128 B/cycle 8-engine limit) for 2-16 KB tiles, and 100-107 B/cycle at 1 KB.
-- **Small tiles are issue-bound**: about 7.4 DM cycles per IDMA transaction from one core (16 B tiles: 2.1 B/cycle). Six cores issue about 6x faster (16 B: 7.6, 128 B: 58 B/cycle), but add little from 1 KB tiles up because they share the same 8 engines.
-- **NOC loopback writes** cost about 22 DM cycles each to issue and plateau at 55-60 B/cycle from 2 KB tiles up, with 1 or 6 cores. The IDMA moves 2.5-3x more for tiles up to 512 B, about 2x more for 1-16 KB, and 1.5x more for unsplit 64 KB tiles.
+- **The IDMA reaches 109-118 B/cycle** (85-92 % of the 128 B/cycle 8-engine limit) for 2-16 KB tiles from one core, and 99 B/cycle at 1 KB.
+- **Small tiles are issue-bound**: one core issues an IDMA transaction every 7.5 DM cycles and a NOC write every 9 cycles (16 B tiles: 2.1 vs 1.7 B/cycle). Six cores issue about 3x faster for IDMA (16 B: 6.3, 128 B: 53 B/cycle) and 1.7x for NOC.
+- **NOC loopback writes plateau at 56-60 B/cycle** from 2 KB tiles up, with 1 or 6 cores. With one core the IDMA moves 1.2x more up to 256 B, about 2x more for 1-32 KB, and 1.5x more for unsplit 64 KB tiles; with six cores, 1.5-2.2x at every size.
 - **Unsplit large tiles fall off** (1 core 64 KB: 92 B/cycle; 6 cores from 16 KB). One transaction occupies one engine, and with only a few large tiles in flight some engines sit idle. See the packet-size plots below for the fix.
 
 ![Quasar IDMA vs NOC Bandwidth](./quasar/images/Quasar%20IDMA%20vs%20NOC%20Bandwidth.png)
@@ -578,7 +583,7 @@ Pipelined IDMA copy with `MAX_BYTES_IN_PACKET` swept from 16 B (1 KB for tiles >
 tile size, request VC advancing per packet. Each cell is the bandwidth for one (tile size, packet
 size) pair. The diagonal is "no split"; the outlined cell is the best packet size for the row.
 
-- **Never split tiles of 4 KB or less.** The packetizer costs about 5 DM cycles per packet per issuing core, so a packet of P bytes caps one core at about P/5 B/cycle (16 B packets: 3 B/cycle). The best split is within 2 % of no split.
+- **Never split tiles of 4 KB or less.** The packetizer costs about 5 DM cycles per packet per issuing core, so a packet of P bytes caps one core at about P/5 B/cycle (16 B packets: 3 B/cycle). The best split gains at most 5 % over no split.
 - **Split large tiles into 1-8 KB packets.** With 1 core, 2 KB packets hold 117 B/cycle for every tile from 8 to 64 KB.
 
 ![Quasar IDMA Packet Size Sweep](./quasar/images/Quasar%20IDMA%20Packet%20Size%20Sweep.png)
@@ -586,8 +591,8 @@ To view these results in a table, refer to the relevant [csv](./quasar/csv/Quasa
 
 #### Quasar IDMA Optimal Packet Size
 
-Best packet size per tile size (from the sweep above) against not splitting. Gains: 1 core +10 %
-at 16 KB, +29 % at 32 KB and +69 % at 64 KB; 6 cores +9 % to +31 % for 8-64 KB.
+Best packet size per tile size (from the sweep above) against not splitting. Gains: 1 core +11 %
+at 16 KB, +29 % at 32 KB and +69 % at 64 KB; 6 cores +8 % to +28 % for 8-64 KB.
 
 > The large-tile points use 3-18 tiles, so ramp-up and drain are a visible part of the time.
 > The 1-core 64 KB unsplit copy measures 92 B/cycle with 18 tiles (plot above) and 69 B/cycle
@@ -599,19 +604,31 @@ To view these results in a table, refer to the relevant [csv](./quasar/csv/Quasa
 #### Quasar IDMA vs NOC Serialized
 
 One DM core, one transaction in flight: issue, wait for completion (IDMA ack, or NOC write
-barrier), issue the next. Left: latency of one transaction. Right: the resulting bandwidth.
+ack), issue the next. Left: latency of one transaction. Right: the resulting bandwidth.
 
-- **Fixed latency: IDMA about 54 DM cycles, NOC about 100** (tiles <= 64 B). Unsplit IDMA is faster up to 512 B and even at 1 KB.
-- **An unsplit IDMA transaction is capped at one engine (16 B/cycle)**, so from 2 KB the NOC wins (64 KB: NOC 54 vs IDMA 15.7 B/cycle).
-- **Splitting the transaction fixes that.** With 256 B-1 KB packets (8 KB at 64 KB) and the VC advancing per packet, one transaction is spread over the engines. The IDMA then beats the NOC at every size: 4 KB = 35 vs 24, 64 KB = 102 vs 54 B/cycle. Splitting NOC writes changes nothing, so the two NOC lines coincide.
+- **Fixed latency: IDMA about 54 DM cycles, NOC 83-88** (tiles <= 64 B). Unsplit IDMA is faster up to 512 B.
+- **An unsplit IDMA transaction is capped at one engine (16 B/cycle)**, so from 1 KB the NOC wins (64 KB: NOC 56 vs IDMA 15.7 B/cycle).
+- **Splitting the transaction fixes that.** With 256 B-1 KB packets (8 KB at 64 KB) and the VC advancing per packet, one transaction is spread over the engines. The IDMA then beats the NOC at every size: 4 KB = 35 vs 26, 64 KB = 102 vs 56 B/cycle. Splitting NOC writes changes nothing, so the two NOC lines coincide.
 
 ![Quasar IDMA vs NOC Serialized](./quasar/images/Quasar%20IDMA%20vs%20NOC%20Serialized.png)
 To view these results in a table, refer to the relevant [csv](./quasar/csv/Quasar%20IDMA%20vs%20NOC%20Serialized.csv).
 
+#### Quasar IDMA vs NOC 2KB Packets
+
+One packet size for every tile size instead of the best one per tile: `MAX_BYTES_IN_PACKET` =
+2 KB for both the IDMA (request VC advancing per packet) and the NOC, pipelined, 1 and 6 DM cores.
+Dashed: the default packet size (the IDMA and NOC lines of the first plot).
+
+- **IDMA holds 109-120 B/cycle from 2 KB to 64 KB tiles with one core, and 112-114 with six** (64 KB: 120 vs 92 unsplit, 113 vs 89). Tiles of 2 KB or less are not split, so they match the default within 6 %.
+- **The NOC does not change** (within 4 % of the default at every size): the packet size does not move its 56-60 B/cycle cap.
+
+![Quasar IDMA vs NOC 2KB Packets](./quasar/images/Quasar%20IDMA%20vs%20NOC%202KB%20Packets.png)
+To view these results in a table, refer to the relevant [csv](./quasar/csv/Quasar%20IDMA%20vs%20NOC%202KB%20Packets.csv).
+
 **When to use which (L1 -> L1 on one Tensix):**
 
-- **Bulk copies → IDMA**, with the request VC rotating over the 8 IDMA VCs: about 2x the NOC loopback bandwidth.
-- **Tiles above 8 KB → set `MAX_BYTES_IN_PACKET` to 1-8 KB** (2 KB for one core) with the VC advancing per packet. **Tiles of 4 KB or less → leave it at the default.**
+- **Bulk copies → IDMA**, with the request VC rotating over the 8 IDMA VCs: about 2x the NOC loopback bandwidth, at the same RISC-V issue cost.
+- **Tiles above 8 KB → set `MAX_BYTES_IN_PACKET` to 1-8 KB** with the VC advancing per packet. **2 KB is a safe single setting for every tile size**: it never splits tiles of 2 KB or less, and holds 109-120 B/cycle above that.
 - **Latency-bound single transfers → IDMA**: lower fixed latency. Above about 1 KB, split the transfer into 256 B-1 KB packets.
 
 For more information on these tests, refer to [README](https://github.com/tenstorrent/tt-metal/tree/main/tests/tt_metal/tt_metal/data_movement/quasar_idma_perf/README.md).
